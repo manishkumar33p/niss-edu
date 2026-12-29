@@ -1,0 +1,166 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function sameSchool(schoolId) { return signedIn() && request.auth.token.schoolId == schoolId; }
+    function manager(schoolId) { return sameSchool(schoolId) && request.auth.token.role in ['School Admin', 'Principal']; }
+    function staff(schoolId) { return sameSchool(schoolId) && request.auth.token.role in ['School Admin', 'Principal', 'Teacher']; }
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || request.auth.token.platformAdmin == true || (resource.data.schoolId != null && resource.data.schoolId == request.auth.token.schoolId && request.auth.token.role in ['School Admin','Principal']));
+      allow update: if signedIn() && request.auth.uid == uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChangePassword','passwordChangedAt']);
+      allow create, delete: if false;
+    }
+    match /schools/{schoolId} {
+      allow read: if sameSchool(schoolId) || (signedIn() && request.auth.token.platformAdmin == true);
+      allow create, update, delete: if false;
+      match /{collectionName}/{recordId} {
+        allow read, write: if manager(schoolId);
+        allow read: if staff(schoolId) && collectionName in ['students','classes','timetable','notices','attendance','admissions'];
+        allow create, update: if sameSchool(schoolId) && request.auth.token.role == 'Teacher' && collectionName in ['attendance','workspace','assignments'];
+        allow read: if sameSchool(schoolId) && request.auth.token.role == 'Parent' && resource.data.parentUid == request.auth.uid;
+        allow read: if sameSchool(schoolId) && request.auth.token.role == 'Student' && resource.data.studentUid == request.auth.uid;
+      }
+    }
+
+    // ===== NISS Edu =====
+    function eduSuper() { return request.auth != null && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'Platform Admin' && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.active == true; }
+    function eduMe() { return get(/databases/$(database)/documents/edu_users/$(request.auth.uid)).data; }
+    function eduInst(code) { return get(/databases/$(database)/documents/edu_inst/$(code)).data; }
+    function eduLive(code) { return request.auth != null && eduMe().active == true && eduMe().inst == code && eduInst(code).status == 'Active' && eduInst(code).untilMs >= request.time.toMillis(); }
+    function eduAdmin(code) { return eduLive(code) && eduMe().role == 'admin'; }
+
+    match /edu_logins/{id} {
+      allow get: if true;
+      allow create: if (eduSuper() || eduAdmin(request.resource.data.inst)) && id.split('_')[0] == request.resource.data.inst;
+      allow update: if (eduSuper() || eduAdmin(resource.data.inst)) && request.resource.data.inst == resource.data.inst;
+    }
+    match /edu_users/{uid} {
+      allow get: if request.auth != null && (request.auth.uid == uid || eduSuper() || eduAdmin(resource.data.inst));
+      allow list: if eduSuper() || eduAdmin(resource.data.inst);
+      allow create: if (eduSuper() || eduAdmin(request.resource.data.inst)) && request.resource.data.role in ['admin', 'accountant', 'teacher', 'student'];
+      allow update: if (eduSuper() || eduAdmin(resource.data.inst)) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active']);
+    }
+    // someone forgot the password: anyone may ask, once, for a login that exists. Only the school sees it.
+    match /edu_resets/{id} {
+      allow create: if exists(/databases/$(database)/documents/edu_logins/$(id)) && request.resource.data.keys().hasOnly(['inst', 'login', 'at']) && request.resource.data.inst == id.split('_')[0] && request.resource.data.login == id.split('_')[1] && request.resource.data.at == request.time;
+      allow read, delete: if eduSuper() || eduAdmin(resource.data.inst);
+    }
+    match /edu_inst/{code} {
+      allow get: if eduSuper() || (request.auth != null && eduMe().inst == code);
+      allow list, create: if eduSuper();
+      allow update: if eduSuper() || (eduAdmin(code) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'counts']));
+
+      function admin() { return eduAdmin(code); }
+      function office() { return eduLive(code) && eduMe().role in ['admin', 'accountant']; }
+      function acc() { return get(/databases/$(database)/documents/edu_inst/$(code)/access/$(eduMe().ref)).data; }
+      function teacher() { return eduLive(code) && eduMe().role == 'teacher' && acc().active == true; }
+      function teaches(c) { return teacher() && c in acc().teach; }
+      function owns(c) { return teacher() && c in acc().own; }
+      function feeTeacher(c) { return owns(c) && acc().canFees == true; }
+      function me() { return get(/databases/$(database)/documents/edu_inst/$(code)/students/$(eduMe().ref)).data; }
+      function student() { return eduLive(code) && eduMe().role == 'student' && me().status == 'Active'; }
+      function self(sid) { return student() && eduMe().ref == sid; }
+      function inClass(c) { return student() && me().cls == c; }
+      function member() { return office() || teacher() || student(); }
+
+      match /main/{id} {
+        allow read: if member();
+        allow create: if eduSuper() || admin();
+        allow update: if admin() || (id == 'counters' && (office() || (teacher() && acc().canFees == true && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['receipt']))));
+      }
+      function page(m) { return get(/databases/$(database)/documents/edu_inst/$(code)/main/config).data.custom.mods[m]; }
+      match /records/{id} {
+        allow read: if admin() || ((office() || teacher()) && eduMe().role in page(resource.data.m).view) || (self(resource.data.sid) && eduMe().role in page(resource.data.m).view);
+        allow create: if admin() || ((office() || teacher()) && eduMe().role in page(request.resource.data.m).edit && request.resource.data.by == eduMe().ref);
+        allow update: if admin() || ((office() || teacher()) && eduMe().role in page(resource.data.m).edit && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['v', 'sid']));
+        allow delete: if admin() || ((office() || teacher()) && eduMe().role in page(resource.data.m).edit && resource.data.by == eduMe().ref);
+      }
+      // staff check-in: own entry, server time, today's date in India, inside the school, with a photo
+      function gate() { return get(/databases/$(database)/documents/edu_inst/$(code)/main/config).data.gate; }
+      function istDay() { return (request.time + duration.value(330, 'm')).year() * 10000 + (request.time + duration.value(330, 'm')).month() * 100 + (request.time + duration.value(330, 'm')).day(); }
+      function near(p) { return latlng.value(float(gate().lat), float(gate().lng)).distance(latlng.value(float(p.lat), float(p.lng))) <= gate().radius; }
+      function punchOk(p, id) { return teacher() && gate().on == true && p.staff == eduMe().ref && p.at == request.time && p.day == istDay() && p.m * 100 < p.day && p.m * 100 > p.day - 100 && p.kind in ['in', 'out'] && id == string(p.day) + '_' + p.staff + '_' + p.kind && near(p) && getAfter(/databases/$(database)/documents/edu_inst/$(code)/face/$(id)).data.staff == p.staff; }
+      function faceOk(id) { return teacher() && request.resource.data.staff == eduMe().ref && request.resource.data.photo.size() > 1000 && request.resource.data.photo.size() < 80000 && getAfter(/databases/$(database)/documents/edu_inst/$(code)/punch/$(id)).data.staff == eduMe().ref && getAfter(/databases/$(database)/documents/edu_inst/$(code)/punch/$(id)).data.at == request.time; }
+      match /punch/{id} {
+        allow read: if office() || (teacher() && resource.data.staff == eduMe().ref);
+        allow create: if punchOk(request.resource.data, id);
+        allow update: if resource.data.kind == 'out' && punchOk(request.resource.data, id);
+        allow delete: if admin();
+      }
+      match /face/{id} {
+        allow get: if office() || (teacher() && resource.data.staff == eduMe().ref);
+        allow create, update: if faceOk(id);
+        allow delete: if admin();
+      }
+      match /old/{id} { allow read: if office(); allow write: if admin(); }
+      match /touch/{id} { allow create, update: if office() || teacher(); }
+      match /classes/{id} { allow read: if member(); allow write: if admin(); }
+      match /staff/{id} { allow read: if member(); allow write: if admin(); }
+      match /routes/{id} { allow read: if member(); allow write: if office(); }
+      match /exams/{id} { allow read: if member(); allow write: if admin(); }
+      match /events/{id} { allow read: if member(); allow write: if admin(); }
+      match /timetable/{id} { allow read: if office() || teacher() || inClass(id); allow write: if admin(); }
+      match /substitutions/{id} { allow read: if office() || teacher(); allow write: if admin(); }
+      match /access/{id} { allow get: if admin() || (teacher() && eduMe().ref == id); allow write: if admin(); }
+      match /staffPay/{id} { allow read: if office(); allow write: if admin(); }
+      match /staffAtt/{id} { allow read, write: if office(); }
+      match /mine/{id} { allow get: if office() || (teacher() && eduMe().ref == id); allow write: if office(); }
+      match /payroll/{id} { allow read, write: if office(); }
+      match /slips/{id} { allow get: if office() || (teacher() && eduMe().ref == id); allow write: if office(); }
+      match /adjustments/{id} { allow read, write: if office(); }
+      match /expenses/{id} { allow read, write: if office(); }
+      match /admissions/{id} { allow read, write: if office(); }
+      match /books/{id} { allow read, write: if office(); }
+      match /issues/{id} { allow read, write: if office(); }
+      match /certificates/{id} { allow read: if office(); allow write: if admin(); }
+      match /leaves/{id} {
+        allow read: if office() || (teacher() && resource.data.staff == eduMe().ref);
+        allow create: if office() || (teacher() && request.resource.data.staff == eduMe().ref && request.resource.data.status == 'Pending');
+        allow update, delete: if admin();
+      }
+      match /students/{id} {
+        allow get: if office() || self(id) || teaches(resource.data.cls);
+        allow list: if office() || teaches(resource.data.cls);
+        allow create: if office();
+        allow update, delete: if admin();
+      }
+      match /pay/{sid} {
+        allow get: if office() || self(sid) || feeTeacher(resource.data.cls);
+        allow list: if office() || feeTeacher(resource.data.cls);
+        allow create: if office() || (feeTeacher(request.resource.data.cls) && get(/databases/$(database)/documents/edu_inst/$(code)/students/$(sid)).data.cls == request.resource.data.cls);
+        // receipts can be added, but only the principal can cancel or change one
+        allow update: if admin() || ((office() || feeTeacher(resource.data.cls)) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['p']) && request.resource.data.p.diff(resource.data.p).affectedKeys() == request.resource.data.p.diff(resource.data.p).addedKeys());
+        allow delete: if admin();
+      }
+      match /attendance/{id} {
+        allow read: if office() || teaches(resource.data.cls) || inClass(resource.data.cls);
+        allow create: if admin() || owns(request.resource.data.cls);
+        allow update: if admin() || (owns(resource.data.cls) && request.resource.data.cls == resource.data.cls);
+        allow delete: if admin();
+      }
+      match /marks/{id} {
+        allow read: if admin() || teaches(resource.data.cls);
+        allow create: if admin() || teaches(request.resource.data.cls);
+        allow update: if admin() || (teaches(resource.data.cls) && request.resource.data.cls == resource.data.cls);
+        allow delete: if admin();
+      }
+      match /cosch/{id} { allow get: if admin() || teaches(id); allow list: if admin(); allow write: if admin() || owns(id); }
+      match /results/{id} {
+        allow read: if admin() || self(resource.data.sid) || teaches(resource.data.cls);
+        allow create, update: if admin() || teaches(request.resource.data.cls);
+        allow delete: if admin() || teaches(resource.data.cls);
+      }
+      match /homework/{id} { allow read: if admin() || teaches(resource.data.cid) || inClass(resource.data.cid); allow create: if admin() || teaches(request.resource.data.cid); allow update: if admin() || (teaches(resource.data.cid) && request.resource.data.cid == resource.data.cid); allow delete: if admin() || teaches(resource.data.cid); }
+      match /notes/{id} { allow read: if admin() || teaches(resource.data.cid) || inClass(resource.data.cid); allow create: if admin() || teaches(request.resource.data.cid); allow update: if admin() || (teaches(resource.data.cid) && request.resource.data.cid == resource.data.cid); allow delete: if admin() || teaches(resource.data.cid); }
+      match /files/{id} { allow get: if admin() || teaches(resource.data.cid) || inClass(resource.data.cid); allow create: if admin() || teaches(request.resource.data.cid); allow update: if admin() || (teaches(resource.data.cid) && request.resource.data.cid == resource.data.cid); allow delete: if admin() || teaches(resource.data.cid); }
+      match /tests/{id} { allow read: if admin() || teaches(resource.data.cid) || inClass(resource.data.cid); allow create: if admin() || teaches(request.resource.data.cid); allow update, delete: if admin() || teaches(resource.data.cid); }
+      match /subs/{id} { allow read: if admin() || teaches(resource.data.cid) || self(resource.data.sid); allow update: if admin(); allow create: if admin() || (self(request.resource.data.sid) && inClass(request.resource.data.cid) && id == request.resource.data.test + '_' + request.resource.data.sid); allow delete: if admin() || teaches(resource.data.cid); }
+      match /notices/{id} {
+        allow read: if office() || (teacher() && (resource.data.to in ['All', 'Staff'] || resource.data.to in acc().own)) || (student() && (resource.data.to in ['All', 'Students'] || resource.data.to == me().cls));
+        allow create: if admin() || owns(request.resource.data.to);
+        allow delete: if admin() || owns(resource.data.to);
+      }
+    }
+    // ===== end NISS Edu =====
+  }
+}

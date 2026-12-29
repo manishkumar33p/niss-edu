@@ -1,0 +1,24 @@
+import { useState } from 'react'
+import { useApp } from '../../store/AppStore.jsx'
+import { Btn, ClassSelect, Field, Figures, Panel, Table } from '../../components/ui.jsx'
+import { nextClass, preview } from '../../utils/session.js'
+import { inClass } from '../../utils/calc.js'
+import { inr, sessionLabel, today } from '../../utils/format.js'
+export default function NewSession() {
+  const { d, inst, startSession, openOld, toast } = useApp(), y = d.session, now = today(), [o, setO] = useState(() => ({ start: now, carry: true, raise: 0, stay: {}, next: Object.fromEntries(d.classes.map(c => [c.id, nextClass(d, c)])) })), [cid, setCid] = useState(d.classes[0]?.id || ''), [word, setWord] = useState(''), [busy, setBusy] = useState(false), [err, setErr] = useState('')
+  const p = preview(d, o), set = (k, v) => setO(x => ({ ...x, [k]: v })), missing = d.classes.filter(c => !o.next[c.id] && inClass(d, c.id).length), early = now < `${y + 1}-02-01`
+  const go = async () => {
+    if (missing.length) return setErr(`Choose the next class for ${missing.map(c => c.label).join(', ')}.`); if (d.classes.some(c => o.next[c.id] === c.id)) return setErr('A class cannot move into itself. Tick the students who stay back instead.')
+    if (!o.start || o.start > now) return setErr('The first day cannot be in the future. Press the button on the day the new session starts.'); if (word.trim().toUpperCase() !== inst.id) return setErr(`Type ${inst.id} in the box to confirm.`)
+    setErr(''); setBusy(true); const m = await startSession({ ...o, raise: +o.raise || 0 }); setBusy(false); if (m) setErr(m); else toast(`Session ${sessionLabel(y + 1)} has started`)
+  }
+  return <>{d.old?.length > 0 && <Panel title="Old sessions"><p style={{ marginTop: 0 }}>Open an old session to see its attendance, fees, results and report cards. Nothing can be changed there.</p><div className="actions">{d.old.map(k => <Btn key={k} onClick={() => openOld(k)}>Open {sessionLabel(k)}</Btn>)}</div></Panel>}
+    <Panel title={`Start session ${sessionLabel(y + 1)}`}>
+      <p style={{ marginTop: 0, maxWidth: '70ch' }}>Do this once a year, on the first day of the new session, after the final result is published. Students move to the next class, unpaid fees go along, and the attendance register, exams and homework start empty. Session {sessionLabel(y)} is kept and can be opened from here.</p>
+      {early && <p className="error">Session {sessionLabel(y)} is still running. Use this now only in a test institute.</p>}
+      <Figures items={[['Go to the next class', p.up], ['Stay in the same class', p.stay], ['Pass out', p.out], ['Unpaid fees', inr(p.dues), `${p.owe} students`]]} />
+      <div className="form"><Field label="First day of the new session"><input id="ns-start" type="date" max={now} value={o.start} onChange={e => set('start', e.target.value)} /></Field><Field label="Increase tuition fee of all classes by (%)"><input id="ns-raise" type="number" min="0" max="100" value={o.raise} onChange={e => set('raise', e.target.value)} /></Field><label className="check full"><input id="ns-carry" type="checkbox" checked={o.carry} onChange={e => set('carry', e.target.checked)} /><span>Take unpaid fees into the new session as "Previous dues"</span></label></div></Panel>
+    <Panel title="Where each class goes"><Table size={100} rows={d.classes} empty="No classes yet." cols={[{ h: 'Class now', f: c => <b>{c.label}</b> }, { h: 'Students', r: 1, f: c => inClass(d, c.id).length }, { h: 'Next class', f: c => <select id={'nx' + c.id} aria-label={`Next class of ${c.label}`} value={o.next[c.id]} onChange={e => set('next', { ...o.next, [c.id]: e.target.value })}><option value="">Choose</option>{d.classes.filter(x => x.id !== c.id).map(x => <option key={x.id} value={x.id}>{x.label}</option>)}<option value="out">Pass out (leave the institute)</option></select> }]} /></Panel>
+    {d.classes.length > 0 && <Panel title="Students who stay back" right={<ClassSelect list={d.classes} value={cid} onChange={setCid} />}><p className="note" style={{ marginTop: 0 }}>Tick only those who will repeat this class.</p><ul className="list">{inClass(d, cid).map(s => <li key={s.id}><label className="inline"><input id={'sb' + s.id} type="checkbox" checked={!!o.stay[s.id]} onChange={() => set('stay', { ...o.stay, [s.id]: !o.stay[s.id] })} />{s.roll}. {s.name}</label></li>)}</ul></Panel>}
+    <Panel title="Confirm"><p style={{ marginTop: 0, maxWidth: '70ch' }}>Download a backup from the Backup tab first. This cannot be undone with a button.</p><div className="actions"><Field label=""><input id="ns-word" aria-label={`Type ${inst.id} to confirm`} placeholder={`Type ${inst.id}`} value={word} onChange={e => setWord(e.target.value)} /></Field><Btn kind="main" disabled={busy} onClick={go}>{busy ? 'Working, do not close this page…' : `Start session ${sessionLabel(y + 1)}`}</Btn></div>{err && <p className="error" role="alert" style={{ marginTop: 10 }}>{err}</p>}</Panel></>
+}

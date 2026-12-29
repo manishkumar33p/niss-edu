@@ -1,0 +1,1 @@
+.dots{display:inline-flex;gap:4px}.dots i{width:20px;height:20px;border-radius:4px;background:#e1e7f7}.dots .ok{background:var(--blue)}.dots .bad{background:var(--red)}.dots .half{background:repeating-linear-gradient(45deg,var(--blue) 0 4px,#e1e7f7 4px 8px)}.dots .nil{background:none;border:1px dashed var(--line2)}.inst{margin-bottom:16px}
